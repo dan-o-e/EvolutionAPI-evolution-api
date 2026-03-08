@@ -2,10 +2,13 @@ import { getCollectionsDto } from '@api/dto/business.dto';
 import { OfferCallDto } from '@api/dto/call.dto';
 import {
   ArchiveChatDto,
+  BatchRecoverMediaDto,
   BlockUserDto,
   DeleteMessage,
+  FetchGroupHistoryDto,
   getBase64FromMediaMessageDto,
   LastMessage,
+  RetryMediaFromMetadataDto,
   MarkChatUnreadDto,
   NumberBusiness,
   OnWhatsAppDto,
@@ -3889,8 +3892,21 @@ export class BaileysStartupService extends ChannelStartupService {
         }
       }
 
-      if (typeof mediaMessage['mediaKey'] === 'object') {
-        msg.message[mediaType].mediaKey = Uint8Array.from(Object.values(mediaMessage['mediaKey']));
+      if (typeof mediaMessage['mediaKey'] === 'string') {
+        // base64-encoded string (e.g. from HTTP request body) → Uint8Array
+        // This matches OwnPilot retryMediaFromMetadata: new Uint8Array(Buffer.from(base64, 'base64'))
+        msg.message[mediaType].mediaKey = new Uint8Array(Buffer.from(mediaMessage['mediaKey'], 'base64'));
+      } else if (
+        typeof mediaMessage['mediaKey'] === 'object' &&
+        !Buffer.isBuffer(mediaMessage['mediaKey']) &&
+        !(mediaMessage['mediaKey'] instanceof Uint8Array)
+      ) {
+        // Plain object {0:b0, 1:b1, ...} from PostgreSQL JSONB deserialization.
+        // CRITICAL: JSONB stores keys lexicographically ("0","1","10","11",...,"2",...,"9")
+        // so Object.values() gives WRONG byte order. Must sort keys numerically first.
+        const keyObj = mediaMessage['mediaKey'] as Record<string, number>;
+        const sortedKeys = Object.keys(keyObj).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+        msg.message[mediaType].mediaKey = new Uint8Array(sortedKeys.map((k) => keyObj[k]));
       }
 
       let buffer: Buffer;
@@ -3903,30 +3919,57 @@ export class BaileysStartupService extends ChannelStartupService {
           { logger: P({ level: 'error' }) as any, reuploadRequest: this.client.updateMediaMessage },
         );
       } catch {
-        this.logger.error('Download Media failed, trying to retry in 5 seconds...');
-        await new Promise((resolve) => setTimeout(resolve, 5000));
-        const mediaType = Object.keys(msg.message).find((key) => key.endsWith('Message'));
-        if (!mediaType) throw new Error('Could not determine mediaType for fallback');
+        this.logger.error('Download Media failed, attempting explicit updateMediaMessage (Baileys RC9 reuploadRequest bug workaround)...');
 
+        // Baileys RC9 bug: reuploadRequest callback never triggers because downloadMediaMessage
+        // checks error.status but Boom sets output.statusCode — so the automatic re-upload path
+        // is dead code. Fix: explicitly call updateMediaMessage to get a fresh CDN URL,
+        // then retry the download. This mirrors the technique used in OwnPilot retryMediaFromMetadata().
         try {
-          const media = await downloadContentFromMessage(
-            {
-              mediaKey: msg.message?.[mediaType]?.mediaKey,
-              directPath: msg.message?.[mediaType]?.directPath,
-              url: `https://mmg.whatsapp.net${msg?.message?.[mediaType]?.directPath}`,
-            },
-            await this.mapMediaType(mediaType),
+          const REUPLOAD_TIMEOUT_MS = 30_000;
+          this.logger.info('Requesting media re-upload from sender device via updateMediaMessage...');
+          const updatedMsg = await Promise.race([
+            this.client.updateMediaMessage({ key: msg.key, message: msg.message }),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error('updateMediaMessage timed out after 30s — sender device may be offline')),
+                REUPLOAD_TIMEOUT_MS,
+              ),
+            ),
+          ]);
+          buffer = await downloadMediaMessage(
+            updatedMsg,
+            'buffer',
             {},
+            { logger: P({ level: 'error' }) as any, reuploadRequest: this.client.updateMediaMessage },
           );
-          const chunks = [];
-          for await (const chunk of media) {
-            chunks.push(chunk);
+          this.logger.info('Download Media successful after explicit updateMediaMessage!');
+        } catch (reuploadErr) {
+          this.logger.error(`updateMediaMessage failed: ${reuploadErr?.message} — falling back to downloadContentFromMessage...`);
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          const mediaType = Object.keys(msg.message).find((key) => key.endsWith('Message'));
+          if (!mediaType) throw new Error('Could not determine mediaType for fallback');
+
+          try {
+            const media = await downloadContentFromMessage(
+              {
+                mediaKey: msg.message?.[mediaType]?.mediaKey,
+                directPath: msg.message?.[mediaType]?.directPath,
+                url: `https://mmg.whatsapp.net${msg?.message?.[mediaType]?.directPath}`,
+              },
+              await this.mapMediaType(mediaType),
+              {},
+            );
+            const chunks = [];
+            for await (const chunk of media) {
+              chunks.push(chunk);
+            }
+            buffer = Buffer.concat(chunks);
+            this.logger.info('Download Media with downloadContentFromMessage was successful!');
+          } catch (fallbackErr) {
+            this.logger.error('Download Media with downloadContentFromMessage also failed!');
+            throw fallbackErr;
           }
-          buffer = Buffer.concat(chunks);
-          this.logger.info('Download Media with downloadContentFromMessage was successful!');
-        } catch (fallbackErr) {
-          this.logger.error('Download Media with downloadContentFromMessage also failed!');
-          throw fallbackErr;
         }
       }
       const typeMessage = getContentType(msg.message);
@@ -5118,5 +5161,264 @@ export class BaileysStartupService extends ChannelStartupService {
         records: formattedMessages,
       },
     };
+  }
+
+  /**
+   * Retry media download using caller-supplied metadata (mediaKey base64, directPath, url).
+   * Does NOT require the message to exist in EA's own DB — mirrors OwnPilot retryMediaFromMetadata().
+   *
+   * Algorithm (same as OwnPilot):
+   *   1. Reconstruct minimal WAMessage from provided metadata
+   *   2. Try direct downloadMediaMessage (fast-path for valid CDN)
+   *   3. If expired → explicit updateMediaMessage [30s timeout] → retry download
+   */
+  public async retryMediaFromMetadata(data: RetryMediaFromMetadataDto, getBuffer = false) {
+    if (!this.client || this.connectionStatus?.state !== 'open') {
+      throw new BadRequestException('WhatsApp is not connected');
+    }
+
+    const {
+      messageId, remoteJid, participant, fromMe = false,
+      mediaKey, directPath, url, mimeType, filename, fileLength, convertToMp4 = false,
+    } = data;
+
+    // Reconstruct WAMessage proto from caller-supplied metadata
+    const mediaKeyBytes = new Uint8Array(Buffer.from(mediaKey, 'base64'));
+    const reconstructedMsg = {
+      key: { id: messageId, remoteJid, fromMe, participant },
+      message: {
+        documentMessage: {
+          url,
+          directPath,
+          mediaKey: mediaKeyBytes,
+          mimetype: mimeType ?? 'application/octet-stream',
+          fileName: filename,
+          fileLength: fileLength != null ? BigInt(fileLength) as any : undefined,
+        },
+      },
+    };
+
+    let buffer: Buffer;
+
+    // Step 1: direct download
+    try {
+      buffer = await downloadMediaMessage(
+        reconstructedMsg as any,
+        'buffer',
+        {},
+        { logger: P({ level: 'error' }) as any, reuploadRequest: this.client.updateMediaMessage },
+      );
+      this.logger.log(`[retryMediaFromMetadata] Direct download success msgId=${messageId} size=${buffer?.length}`);
+    } catch {
+      // Step 2: explicit updateMediaMessage (Baileys RC9 bug workaround — same as getBase64FromMediaMessage)
+      this.logger.error(`[retryMediaFromMetadata] Direct download failed for msgId=${messageId}, requesting re-upload...`);
+      try {
+        const updatedMsg = await Promise.race([
+          this.client.updateMediaMessage(reconstructedMsg as any),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('updateMediaMessage timed out — sender offline')), 30_000),
+          ),
+        ]);
+        buffer = await downloadMediaMessage(
+          updatedMsg,
+          'buffer',
+          {},
+          { logger: P({ level: 'error' }) as any, reuploadRequest: this.client.updateMediaMessage },
+        );
+        this.logger.log(`[retryMediaFromMetadata] Re-upload success msgId=${messageId} size=${buffer?.length}`);
+      } catch (err: any) {
+        throw new BadRequestException(`Media recovery failed for msgId=${messageId}: ${err?.message}`);
+      }
+    }
+
+    if (!buffer) throw new BadRequestException(`Empty buffer for msgId=${messageId}`);
+
+    if (convertToMp4 && mimeType?.includes('audio')) {
+      try {
+        const mp4 = await this.processAudioMp4(buffer.toString('base64'));
+        const mp4Str = Buffer.isBuffer(mp4) ? (mp4 as Buffer).toString('base64') : (mp4 as string);
+        return getBuffer ? Buffer.from(mp4Str, 'base64') : { base64: mp4Str, mimetype: 'video/mp4', filename };
+      } catch { /* fall through to raw */ }
+    }
+
+    const base64 = buffer.toString('base64');
+    return getBuffer ? buffer : { base64, mimetype: mimeType, filename };
+  }
+
+  /**
+   * Trigger on-demand WhatsApp history sync for a group.
+   * WhatsApp responds with old message protos — including fresh mediaKey + directPath —
+   * which are then stored in EA's Message table via messaging-history.set event.
+   * This is how OwnPilot recovers mediaKeys for old messages not in EA's DB.
+   *
+   * Rate-limited: 1 call per 30 seconds (WhatsApp ban risk).
+   */
+  private _lastHistoryFetchTime = 0;
+
+  public async fetchGroupHistory(data: FetchGroupHistoryDto) {
+    if (!this.client || this.connectionStatus?.state !== 'open') {
+      throw new BadRequestException('WhatsApp is not connected');
+    }
+
+    const { groupJid, count = 50, anchorMessageId, anchorTimestamp, anchorFromMe = false, anchorParticipant } = data;
+
+    if (!groupJid.endsWith('@g.us')) {
+      throw new BadRequestException('groupJid must end with @g.us');
+    }
+
+    const now = Date.now();
+    if (now - this._lastHistoryFetchTime < 30_000) {
+      const waitSec = Math.ceil((30_000 - (now - this._lastHistoryFetchTime)) / 1000);
+      throw new BadRequestException(`Rate limited — wait ${waitSec}s before next fetchGroupHistory`);
+    }
+    this._lastHistoryFetchTime = now;
+
+    const safeCount = Math.min(Math.max(count, 1), 50);
+    const anchorKey = {
+      remoteJid: groupJid,
+      fromMe: anchorFromMe,
+      id: anchorMessageId ?? '',
+      participant: anchorParticipant,
+    };
+    const anchorTs = anchorTimestamp ?? 0;
+
+    const sessionId = await this.client.fetchMessageHistory(safeCount, anchorKey, anchorTs);
+
+    this.logger.log(
+      `[fetchGroupHistory] Requested ${safeCount} messages for ${groupJid} ` +
+      `anchorId=${anchorKey.id || 'none'} anchorTs=${anchorTs} sessionId=${sessionId}`,
+    );
+
+    return {
+      sessionId,
+      groupJid,
+      count: safeCount,
+      message: 'History sync requested. WhatsApp will deliver messages via messaging-history.set event (async).',
+    };
+  }
+
+  /**
+   * Batch media recovery pipeline — mirrors OwnPilot's recover-media endpoint.
+   *
+   * For each messageId:
+   *   1. Fetch metadata (mediaKey, directPath, url, mimeType, fileName) from EA's Message table
+   *   2. Call retryMediaFromMetadata (direct download → on fail: updateMediaMessage + retry)
+   *   3. If S3 enabled and storeToMinIO=true:
+   *      a. Upload buffer to MinIO (same path structure as regular media handler)
+   *      b. Upsert prismaRepository.media record
+   *      c. Update message.mediaUrl in DB
+   *
+   * This makes EA self-sufficient for expired CDN recovery without external orchestrators.
+   */
+  public async batchRecoverMedia(data: BatchRecoverMediaDto) {
+    const { messageIds, continueOnError = true, storeToMinIO = true } = data;
+
+    if (!messageIds?.length) throw new BadRequestException('messageIds array is required and must not be empty');
+
+    const s3Enabled = this.configService.get<S3>('S3').ENABLE;
+    const results: Array<{ messageId: string; status: 'ok' | 'skip' | 'error'; mediaUrl?: string; error?: string }> = [];
+
+    for (const msgKeyId of messageIds) {
+      try {
+        // Step 1: Fetch message metadata from DB
+        const dbMsg = await this.prismaRepository.message.findFirst({
+          where: { key: { path: ['id'], equals: msgKeyId }, instanceId: this.instanceId },
+        });
+
+        if (!dbMsg) {
+          results.push({ messageId: msgKeyId, status: 'skip', error: 'Message not found in DB' });
+          continue;
+        }
+
+        const msgContent: any = typeof dbMsg.message === 'object' && dbMsg.message !== null ? dbMsg.message : {};
+        const doc = msgContent.documentMessage ?? msgContent.imageMessage ?? msgContent.videoMessage
+          ?? msgContent.audioMessage ?? msgContent.stickerMessage;
+
+        if (!doc?.mediaKey || !doc?.directPath) {
+          results.push({ messageId: msgKeyId, status: 'skip', error: 'No mediaKey/directPath in message' });
+          continue;
+        }
+
+        // Skip if already has a MinIO mediaUrl (already recovered)
+        if (doc.mediaUrl && !doc.mediaUrl.includes('mmg.whatsapp.net')) {
+          results.push({ messageId: msgKeyId, status: 'skip', error: 'Already stored in MinIO' });
+          continue;
+        }
+
+        const key: any = typeof dbMsg.key === 'object' && dbMsg.key !== null ? dbMsg.key : {};
+        const mimeType: string = doc.mimetype ?? 'application/octet-stream';
+        const filename: string = doc.fileName ?? doc.title ?? `${msgKeyId}.bin`;
+
+        // Step 2: Download (with expired URL recovery)
+        const buffer = await this.retryMediaFromMetadata(
+          {
+            messageId: msgKeyId,
+            remoteJid: key.remoteJid ?? '',
+            participant: key.participant,
+            fromMe: key.fromMe ?? false,
+            mediaKey: typeof doc.mediaKey === 'string' ? doc.mediaKey
+              : Buffer.from(Object.keys(doc.mediaKey).sort((a, b) => parseInt(a) - parseInt(b)).map((k) => doc.mediaKey[k])).toString('base64'),
+            directPath: doc.directPath,
+            url: doc.url ?? '',
+            mimeType,
+            filename,
+          },
+          true, // getBuffer=true
+        ) as Buffer;
+
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+          results.push({ messageId: msgKeyId, status: 'error', error: 'Empty buffer returned' });
+          if (!continueOnError) break;
+          continue;
+        }
+
+        // Step 3: Upload to MinIO + update DB
+        if (s3Enabled && storeToMinIO) {
+          const mediaType = 'document';
+          const fullName = join(
+            `${this.instance.id}`,
+            key.remoteJid ?? 'unknown',
+            mediaType,
+            `${Date.now()}_${filename}`,
+          );
+
+          await s3Service.uploadFile(fullName, buffer, buffer.length, { 'Content-Type': mimeType });
+
+          // Upsert media record
+          const existingMedia = await this.prismaRepository.media.findFirst({
+            where: { messageId: dbMsg.id, instanceId: this.instanceId },
+          });
+          if (!existingMedia) {
+            await this.prismaRepository.media.create({
+              data: { messageId: dbMsg.id, instanceId: this.instanceId, type: mediaType, fileName: fullName, mimetype: mimeType },
+            });
+          }
+
+          // Update message.mediaUrl so future reads skip re-download
+          const mediaUrl = await s3Service.getObjectUrl(fullName);
+          const updatedContent = { ...msgContent };
+          const docKey = Object.keys(updatedContent).find((k) => k.endsWith('Message'));
+          if (docKey) updatedContent[docKey] = { ...updatedContent[docKey], mediaUrl };
+          await this.prismaRepository.message.update({ where: { id: dbMsg.id }, data: { message: updatedContent } });
+
+          this.logger.log(`[batchRecoverMedia] ✓ ${filename} → MinIO: ${fullName} (${buffer.length} bytes)`);
+          results.push({ messageId: msgKeyId, status: 'ok', mediaUrl });
+        } else {
+          // S3 disabled — just report size
+          this.logger.log(`[batchRecoverMedia] ✓ ${filename} downloaded (${buffer.length} bytes, S3 disabled)`);
+          results.push({ messageId: msgKeyId, status: 'ok' });
+        }
+      } catch (err: any) {
+        this.logger.error(`[batchRecoverMedia] ✗ ${msgKeyId}: ${err?.message}`);
+        results.push({ messageId: msgKeyId, status: 'error', error: err?.message });
+        if (!continueOnError) break;
+      }
+    }
+
+    const ok = results.filter((r) => r.status === 'ok').length;
+    const skip = results.filter((r) => r.status === 'skip').length;
+    const error = results.filter((r) => r.status === 'error').length;
+
+    return { total: messageIds.length, ok, skip, error, results };
   }
 }
